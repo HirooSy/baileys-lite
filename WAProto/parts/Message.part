@@ -113,6 +113,10 @@ Message.prototype.paymentReminderMessage = null;
 Message.prototype.splitPaymentMessage = null;
 Message.prototype.newsletterAdminProfileStatusMessage = null;
 Message.prototype.rootSecretDistributeMessage = null;
+Message.prototype.botPlatformRegistrationSuccessMessage = null;
+Message.prototype.newsletterScheduledMessage = null;
+Message.prototype.acp2SettingMessage = null;
+Message.prototype.botGroupParticipantMessage = null;
 let $oneOfFields;
 Object.defineProperty(Message.prototype, "_conversation", {
 get: $util.oneOfGetter($oneOfFields = ["conversation"]),
@@ -546,6 +550,22 @@ Object.defineProperty(Message.prototype, "_rootSecretDistributeMessage", {
 get: $util.oneOfGetter($oneOfFields = ["rootSecretDistributeMessage"]),
 set: $util.oneOfSetter($oneOfFields)
 });
+Object.defineProperty(Message.prototype, "_botPlatformRegistrationSuccessMessage", {
+get: $util.oneOfGetter($oneOfFields = ["botPlatformRegistrationSuccessMessage"]),
+set: $util.oneOfSetter($oneOfFields)
+});
+Object.defineProperty(Message.prototype, "_newsletterScheduledMessage", {
+get: $util.oneOfGetter($oneOfFields = ["newsletterScheduledMessage"]),
+set: $util.oneOfSetter($oneOfFields)
+});
+Object.defineProperty(Message.prototype, "_acp2SettingMessage", {
+get: $util.oneOfGetter($oneOfFields = ["acp2SettingMessage"]),
+set: $util.oneOfSetter($oneOfFields)
+});
+Object.defineProperty(Message.prototype, "_botGroupParticipantMessage", {
+get: $util.oneOfGetter($oneOfFields = ["botGroupParticipantMessage"]),
+set: $util.oneOfSetter($oneOfFields)
+});
 Message.create = function create(properties) {
 return new Message(properties);
 };
@@ -768,6 +788,14 @@ if (m.newsletterAdminProfileStatusMessage != null && Object.hasOwnProperty.call(
 $root.proto.Message.FutureProofMessage.encode(m.newsletterAdminProfileStatusMessage, w.uint32(1010).fork()).ldelim();
 if (m.rootSecretDistributeMessage != null && Object.hasOwnProperty.call(m, "rootSecretDistributeMessage"))
 $root.proto.Message.RootSecretDistributeMessage.encode(m.rootSecretDistributeMessage, w.uint32(1018).fork()).ldelim();
+if (m.botPlatformRegistrationSuccessMessage != null && Object.hasOwnProperty.call(m, "botPlatformRegistrationSuccessMessage"))
+$root.proto.Message.FutureProofMessage.encode(m.botPlatformRegistrationSuccessMessage, w.uint32(1050).fork()).ldelim();
+if (m.newsletterScheduledMessage != null && Object.hasOwnProperty.call(m, "newsletterScheduledMessage"))
+$root.proto.Message.FutureProofMessage.encode(m.newsletterScheduledMessage, w.uint32(1058).fork()).ldelim();
+if (m.acp2SettingMessage != null && Object.hasOwnProperty.call(m, "acp2SettingMessage"))
+$root.proto.Message.FutureProofMessage.encode(m.acp2SettingMessage, w.uint32(1066).fork()).ldelim();
+if (m.botGroupParticipantMessage != null && Object.hasOwnProperty.call(m, "botGroupParticipantMessage"))
+$root.proto.Message.FutureProofMessage.encode(m.botGroupParticipantMessage, w.uint32(1098).fork()).ldelim();
 return w;
 };
 Message.decode = function decode(r, l, e, n) {
@@ -1213,6 +1241,22 @@ break;
 }
 case 127: {
 m.rootSecretDistributeMessage = $root.proto.Message.RootSecretDistributeMessage.decode(r, r.uint32(), undefined, n + 1);
+break;
+}
+case 131: {
+m.botPlatformRegistrationSuccessMessage = $root.proto.Message.FutureProofMessage.decode(r, r.uint32(), undefined, n + 1);
+break;
+}
+case 132: {
+m.newsletterScheduledMessage = $root.proto.Message.FutureProofMessage.decode(r, r.uint32(), undefined, n + 1);
+break;
+}
+case 133: {
+m.acp2SettingMessage = $root.proto.Message.FutureProofMessage.decode(r, r.uint32(), undefined, n + 1);
+break;
+}
+case 137: {
+m.botGroupParticipantMessage = $root.proto.Message.FutureProofMessage.decode(r, r.uint32(), undefined, n + 1);
 break;
 }
 default:
@@ -1768,6 +1812,26 @@ if (typeof d.rootSecretDistributeMessage !== "object")
 throw TypeError(".proto.Message.rootSecretDistributeMessage: object expected");
 m.rootSecretDistributeMessage = $root.proto.Message.RootSecretDistributeMessage.fromObject(d.rootSecretDistributeMessage, n + 1);
 }
+if (d.botPlatformRegistrationSuccessMessage != null) {
+if (typeof d.botPlatformRegistrationSuccessMessage !== "object")
+throw TypeError(".proto.Message.botPlatformRegistrationSuccessMessage: object expected");
+m.botPlatformRegistrationSuccessMessage = $root.proto.Message.FutureProofMessage.fromObject(d.botPlatformRegistrationSuccessMessage, n + 1);
+}
+if (d.newsletterScheduledMessage != null) {
+if (typeof d.newsletterScheduledMessage !== "object")
+throw TypeError(".proto.Message.newsletterScheduledMessage: object expected");
+m.newsletterScheduledMessage = $root.proto.Message.FutureProofMessage.fromObject(d.newsletterScheduledMessage, n + 1);
+}
+if (d.acp2SettingMessage != null) {
+if (typeof d.acp2SettingMessage !== "object")
+throw TypeError(".proto.Message.acp2SettingMessage: object expected");
+m.acp2SettingMessage = $root.proto.Message.FutureProofMessage.fromObject(d.acp2SettingMessage, n + 1);
+}
+if (d.botGroupParticipantMessage != null) {
+if (typeof d.botGroupParticipantMessage !== "object")
+throw TypeError(".proto.Message.botGroupParticipantMessage: object expected");
+m.botGroupParticipantMessage = $root.proto.Message.FutureProofMessage.fromObject(d.botGroupParticipantMessage, n + 1);
+}
 return m;
 };
 Message.toObject = function toObject(m, o) {
@@ -2313,6 +2377,26 @@ if (m.rootSecretDistributeMessage != null && m.hasOwnProperty("rootSecretDistrib
 d.rootSecretDistributeMessage = $root.proto.Message.RootSecretDistributeMessage.toObject(m.rootSecretDistributeMessage, o);
 if (o.oneofs)
 d._rootSecretDistributeMessage = "rootSecretDistributeMessage";
+}
+if (m.botPlatformRegistrationSuccessMessage != null && m.hasOwnProperty("botPlatformRegistrationSuccessMessage")) {
+d.botPlatformRegistrationSuccessMessage = $root.proto.Message.FutureProofMessage.toObject(m.botPlatformRegistrationSuccessMessage, o);
+if (o.oneofs)
+d._botPlatformRegistrationSuccessMessage = "botPlatformRegistrationSuccessMessage";
+}
+if (m.newsletterScheduledMessage != null && m.hasOwnProperty("newsletterScheduledMessage")) {
+d.newsletterScheduledMessage = $root.proto.Message.FutureProofMessage.toObject(m.newsletterScheduledMessage, o);
+if (o.oneofs)
+d._newsletterScheduledMessage = "newsletterScheduledMessage";
+}
+if (m.acp2SettingMessage != null && m.hasOwnProperty("acp2SettingMessage")) {
+d.acp2SettingMessage = $root.proto.Message.FutureProofMessage.toObject(m.acp2SettingMessage, o);
+if (o.oneofs)
+d._acp2SettingMessage = "acp2SettingMessage";
+}
+if (m.botGroupParticipantMessage != null && m.hasOwnProperty("botGroupParticipantMessage")) {
+d.botGroupParticipantMessage = $root.proto.Message.FutureProofMessage.toObject(m.botGroupParticipantMessage, o);
+if (o.oneofs)
+d._botGroupParticipantMessage = "botGroupParticipantMessage";
 }
 return d;
 };

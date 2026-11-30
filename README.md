@@ -8,6 +8,16 @@
 
 **High-Performance Javascript Baileys**, built for high-scalability workloads, built-in modules, multi-session operation, and full user configurability.
 
+| Feature | Baileys-Lite | Whiskeysockets |
+| --- | --- | --- |
+| RAM usage | 80 mb | 150mb+ |
+| Call | Yes | No |
+| Ping | 8 ms | 200 ms |
+| Multi sessions limit | 100+, still fast | 2-10, slow |
+| LID/PN/Username | Yes, all | Only LID and PN |
+| SQL session | Yes | No |
+| Node required | >=18 | >=20 |
+
 ---
 
 ## Install
@@ -338,7 +348,7 @@ await sock.sendMessage(jid, { flowReply: { name: 'single_select', paramsJson: JS
 
 ```javascript
 await sock.sendMessage(jid, {
-  poll: { name: 'Favorite language?', values: ['JavaScript', 'Python', 'Rust'], selectableCount: 1, canAddOption: false}
+  poll: { name: 'Favorite language?', values: ['JavaScript', 'Python', 'Rust'], selectableCount: 1, canAddOption: true }
 })
 
 // quiz polls: newsletter only, need correctAnswer
@@ -375,7 +385,7 @@ await sock.aiRich()
   .addText('[HyperLink](https://example.com)\nCitation [](https://example.com)')
   .addImage('https://example.com/image.png')
   .addCode('javascript', `console.log('Hello World')`)
-  .addHtml(['<html>Hello world</html>', 'Tab 1'], ['<html>Hi twin</html>', 'Tab 2'])
+  .addHtml(['<html>Hello world</html>', 'Block 1'], ['<html>Hi twin</html>', 'Block 2'])
   .addTable([
     ['Name', 'HirooSy'],
     ['Bio', 'Im developer'],
@@ -418,7 +428,7 @@ await sock.sendMessage(jid, {
 | `addTip(text)` | Small tip line |
 | `addSuggest(suggestion, opts?)` | Follow-up suggestion pill |
 | `addProcess(title)` | In-progress status indicator |
-| `addHtml(...)` | One inline HTML block, or `[html, title]` tab pairs |
+| `addHtml(...)` | One inline HTML block, or `[html, title]` pairs rendered as consecutive blocks with the title above each |
 | `build(opts?)` | Build the raw content without sending |
 | `buildEdit(jid, key, message)` | Builds the edit payload used by bypass download |
 | `send(jid, opts?)` | Sends the message. `opts.bypassDownload` (default `true`) sends the follow-up edit. Other options go to `sendMessage` |

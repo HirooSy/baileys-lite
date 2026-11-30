@@ -222,7 +222,6 @@ export class AIRichBuilder {
 		this._submessages = []
 		this._sections = []
 		this._richResponseSources = []
-		this._embeddedScreens = []
 	}
 
 	setTitle(title) {
@@ -432,16 +431,10 @@ export class AIRichBuilder {
 		if (!args.every(item => Array.isArray(item) && typeof item[0] === 'string')) {
 			throw new TypeError('addHtml() expects a single HTML string, or one or more [html, title] pairs, with an optional trailing options object')
 		}
-		if (!this._embeddedScreens.length) this._embeddedScreens.push({ title: 'Preview', content: [{ __typename: 'FOAIDNixelButtonSheets', tabs: [] }] })
-		const tabs = this._embeddedScreens[0].content[0].tabs
-		this._submessages.push({ messageType: 2, messageText: '[ HTML ]' })
 		for (const [payload, title] of args) {
-			tabs.push({
-				id: `tab_${tabs.length}`,
-				tab_header: title ?? `Tab ${tabs.length + 1}`,
-				sections: [newLayout('Single', { payload, url, trusted_sources: trustedSources, __typename: 'GenAIaeacdsnwHtmlPrimitive' }, { __typename: 'GenAIUnifiedResponseSection' })],
-				step_entries: []
-			})
+			this._submessages.push({ messageType: 2, messageText: '[ HTML ]' })
+			if (typeof title === 'string' && title) this._sections.push(newLayout('Single', { text: title, __typename: 'GenAIMetadataTextPrimitive' }))
+			this._sections.push(newLayout('Single', { payload, url, trusted_sources: trustedSources, __typename: 'GenAIaeacdsnwHtmlPrimitive' }))
 		}
 		return this
 	}
@@ -454,9 +447,8 @@ export class AIRichBuilder {
 
 		const sections = this._footer ? [...this._sections, newLayout('Single', { text: this._footer, __typename: 'GenAIMetadataTextPrimitive' })] : this._sections
 		const responseData = { response_id: randomUUID(), sections }
-		if (this._embeddedScreens.length) responseData.embedded_screens = this._embeddedScreens
 
-		const hasRenderableContent = sections.length > 0 || this._embeddedScreens.length > 0
+		const hasRenderableContent = sections.length > 0
 		const richResponseMessage = { messageType: 1, submessages: this._submessages, contextInfo: { ...forward, ...qObj, ...this._contextInfo } }
 		if (hasRenderableContent) richResponseMessage.unifiedResponse = { data: Buffer.from(JSON.stringify(responseData)).toString('base64') }
 

@@ -927,7 +927,7 @@ const getClientPayload = (config, android) => {
 	return payload
 }
 
-export const generateLoginNode = (userJid, config, android = isAndroidBrowser(config.browser)) => {
+export const generateLoginNode = (userJid, config, android = config.loginAsAndroid !== false || isAndroidBrowser(config.browser)) => {
 	const { user, device } = jidDecode(userJid)
 	const payload = { ...getClientPayload(config, android), passive: true, pull: true, username: +user, device, lidDbMigrated: false }
 	return proto.ClientPayload.fromObject(payload)
