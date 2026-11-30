@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { URL } from 'node:url'
 import { promisify } from 'node:util'
+import { brotliDecompressSync, gunzipSync, inflateRawSync, inflateSync } from 'node:zlib'
 import { proto } from '../../WAProto/index.js'
 import { Boom } from '../foundation/boom.js'
 import { DEF_CALLBACK_PREFIX, DEF_TAG_PREFIX, INITIAL_PREKEY_COUNT, MIN_PREKEY_COUNT, NOISE_WA_HEADER, PROCESSABLE_HISTORY_TYPES, TimeMs, UPLOAD_TIMEOUT } from '../defaults.js'
@@ -43,11 +44,151 @@ const wMexQuery = (variables, queryId, query, generateMessageTag) =>
 		content: [{ tag: 'query', attrs: { query_id: queryId }, content: Buffer.from(JSON.stringify({ variables }), 'utf-8') }]
 	})
 
+const WMEX_INFLATERS = [inflateSync, gunzipSync, inflateRawSync, brotliDecompressSync]
+
+const parseJSONSafe = text => {
+	try {
+		return { value: JSON.parse(text) }
+	} catch {
+		return null
+	}
+}
+
+const extractJSON = text => {
+	const direct = parseJSONSafe(text)
+	if (direct) return direct
+	let tried = 0
+	for (let i = 0; i < text.length && tried < 16; i++) {
+		const open = text[i]
+		if (open !== '{' && open !== '[') continue
+		tried++
+		const end = text.lastIndexOf(open === '{' ? '}' : ']')
+		if (end <= i) continue
+		const parsed = parseJSONSafe(text.slice(i, end + 1))
+		if (parsed) return parsed
+	}
+	return null
+}
+
+const WMEX_NEWSLETTER_SCHEMA = {
+	id: 'ID',
+	state: { type: 'STATE' },
+	thread_metadata: {
+		creation_time: 'STR',
+		name: { id: 'ID', text: 'STR', update_time: 'STR' },
+		picture: { id: 'ID', type: 'PICTURE_TYPE', direct_path: 'STR' },
+		preview: { id: 'ID', type: 'PICTURE_TYPE', direct_path: 'STR' },
+		description: { id: 'ID', text: 'STR', update_time: 'STR' },
+		invite: 'STR',
+		handle: 'STR',
+		subscribers_count: 'STR',
+		verification: 'VERIFICATION',
+		settings: { reaction_codes: { value: 'REACTION' } }
+	},
+	viewer_metadata: { mute: 'MUTE', role: 'ROLE' }
+}
+
+const readWMexVarint = (buffer, offset) => {
+	let value = 0
+	let shift = 0
+	for (let i = offset; i < buffer.length && shift < 35; i++) {
+		const byte = buffer[i]
+		value += (byte & 0x7f) * 2 ** shift
+		shift += 7
+		if (!(byte & 0x80)) return { value, next: i + 1 }
+	}
+	return null
+}
+
+const decodeWMexBinary = (buffer, dataPath) => {
+	if (dataPath !== XWAPaths.xwa2_newsletter_metadata || buffer.length < 3) return undefined
+	const blocks = []
+	let offset = 1
+	while (offset < buffer.length) {
+		const header = readWMexVarint(buffer, offset)
+		if (!header || header.value % 2 === 1) return undefined
+		const end = header.next + header.value / 2
+		if (end > buffer.length) return undefined
+		blocks.push(buffer.subarray(header.next, end))
+		offset = end
+	}
+	const structure = blocks.pop()
+	if (!structure?.length) return undefined
+	const tokens = []
+	for (let i = 0; i < structure.length; ) {
+		const item = readWMexVarint(structure, i)
+		if (!item) return undefined
+		tokens.push(item.value)
+		i = item.next
+	}
+	const queue = blocks.filter(block => block.length)
+	const pools = new Map()
+	let cursor = 0
+	const readValue = type => {
+		const raw = tokens[cursor++]
+		if (typeof raw === 'undefined') throw new Error('end of structure')
+		if (raw % 2 === 1) return null
+		const length = raw / 2
+		if (length === 0) return ''
+		if (!pools.has(type)) pools.set(type, { block: queue.shift(), offset: 0 })
+		const pool = pools.get(type)
+		if (!pool.block || pool.offset + length > pool.block.length) throw new Error('pool overflow')
+		const text = pool.block.toString('utf-8', pool.offset, pool.offset + length)
+		pool.offset += length
+		return text
+	}
+	const readFields = schema => {
+		const fields = {}
+		for (const [key, spec] of Object.entries(schema)) fields[key] = typeof spec === 'string' ? readValue(spec) : readObject(spec)
+		return fields
+	}
+	const readObject = schema => {
+		const marker = tokens[cursor++]
+		if (marker % 2 === 1) return null
+		if (marker !== 0) throw new Error('invalid object marker')
+		return readFields(schema)
+	}
+	try {
+		const value = readFields({ data: { [dataPath]: WMEX_NEWSLETTER_SCHEMA } })
+		const drained = queue.length === 0 && [...pools.values()].every(pool => pool.offset === pool.block.length)
+		return drained ? value : undefined
+	} catch {
+		return undefined
+	}
+}
+
+const decodeWMexContent = (content, dataPath) => {
+	const buffer = typeof content === 'string' ? Buffer.from(content, 'utf-8') : Buffer.from(content)
+	const direct = extractJSON(buffer.toString('utf-8'))
+	if (direct) return { buffer, value: direct.value }
+	const binary = decodeWMexBinary(buffer, dataPath)
+	if (typeof binary !== 'undefined') return { buffer, value: binary }
+	const maxOffset = Math.min(8, buffer.length - 1)
+	for (let offset = 0; offset <= maxOffset; offset++) {
+		const slice = buffer.subarray(offset)
+		for (const inflate of WMEX_INFLATERS) {
+			let output
+			try {
+				output = inflate(slice)
+			} catch {
+				continue
+			}
+			const parsed = extractJSON(output.toString('utf-8'))
+			if (parsed) return { buffer, value: parsed.value }
+		}
+	}
+	return { buffer, value: undefined }
+}
+
 export const executeWMexQuery = async (variables, queryId, dataPath, query, generateMessageTag) => {
 	const result = await wMexQuery(variables, queryId, query, generateMessageTag)
 	const child = getBinaryNodeChild(result, 'result')
 	if (child?.content) {
-		const data = JSON.parse(child.content.toString())
+		const decoded = decodeWMexContent(child.content, dataPath)
+		if (typeof decoded.value === 'undefined') {
+			throw new Boom(`Unsupported w:mex response encoding (${decoded.buffer.subarray(0, 32).toString('hex')})`, { statusCode: 502, data: { queryId, content: decoded.buffer } })
+		}
+		const data = decoded.value
 		if (data.errors && data.errors.length > 0) {
 			const errorMessages = data.errors.map(err => err.message || 'Unknown error').join(', ')
 			const firstError = data.errors[0]

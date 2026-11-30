@@ -56,7 +56,6 @@ export const DEFAULT_CACHE_TTLS = {
 export const DEFAULT_CONNECTION_CONFIG = {
 	version,
 	browser: Browsers.macOS('Chrome'),
-	loginAsAndroid: true,
 	waWebSocketUrl: 'wss://web.whatsapp.com/ws/chat',
 	connectTimeoutMs: 20000,
 	keepAliveIntervalMs: 30000,
