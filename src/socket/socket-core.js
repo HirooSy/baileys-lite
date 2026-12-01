@@ -4,7 +4,7 @@ import { promisify } from 'node:util'
 import { brotliDecompressSync, gunzipSync, inflateRawSync, inflateSync } from 'node:zlib'
 import { proto } from '../../WAProto/index.js'
 import { Boom } from '../foundation/boom.js'
-import { DEF_CALLBACK_PREFIX, DEF_TAG_PREFIX, INITIAL_PREKEY_COUNT, MIN_PREKEY_COUNT, NOISE_WA_HEADER, PROCESSABLE_HISTORY_TYPES, TimeMs, UPLOAD_TIMEOUT } from '../defaults.js'
+import { DEFAULT_CONNECTION_CONFIG, DEF_CALLBACK_PREFIX, DEF_TAG_PREFIX, INITIAL_PREKEY_COUNT, MIN_PREKEY_COUNT, NOISE_WA_HEADER, PROCESSABLE_HISTORY_TYPES, TimeMs, UPLOAD_TIMEOUT } from '../defaults.js'
 import { QueryIds, ReachoutTimelockEnforcementType, DisconnectReason, XWAPaths } from '../constants.js'
 import {
 	aesEncryptCTR,
@@ -24,6 +24,8 @@ import {
 	isAndroidBrowser,
 	makeNoiseHandler,
 	promiseTimeout,
+	rejectWaVersion,
+	resolveWaVersion,
 	signedKeyPair,
 	xmppSignedPreKey
 } from '../utils/wa-protocol-core.js'
@@ -207,6 +209,16 @@ const isUnfinishedPairing = creds => creds?.me?.name === '~' && !creds.account
 export const makeSocket = config => {
 	const { waWebSocketUrl, connectTimeoutMs, logger, keepAliveIntervalMs, browser, auth: authState, printQRInTerminal, defaultQueryTimeoutMs, transactionOpts, qrTimeout, makeSignalRepository } = config
 	const publicWAMBuffer = new BinaryInfo()
+	const versionPinned = config.version !== DEFAULT_CONNECTION_CONFIG.version
+	const versionFetchOptions = config.dispatcher ? { dispatcher: config.dispatcher } : undefined
+	let activeConfig = config
+	let markHandshakeReady
+	let markHandshakeFailed
+	const handshakeReady = new Promise((resolve, reject) => {
+		markHandshakeReady = resolve
+		markHandshakeFailed = reject
+	})
+	handshakeReady.catch(() => {})
 	let serverTimeOffsetMs = 0
 	const uqTagId = generateMdTagPrefix()
 	const generateMessageTag = () => `${uqTagId}${epoch++}`
@@ -475,6 +487,15 @@ export const makeSocket = config => {
 		return result
 	}
 
+	const prepareClientVersion = async () => {
+		if (config.autoUpdateVersion === false) return
+		const version = await resolveWaVersion(config.version, { pinned: versionPinned, floor: DEFAULT_CONNECTION_CONFIG.version, fetchOptions: versionFetchOptions })
+		if (version.join('.') !== config.version.join('.')) {
+			logger.info({ from: config.version.join('.'), to: version.join('.') }, 'using refreshed WhatsApp Web version')
+			activeConfig = { ...config, version }
+		}
+	}
+
 	const validateConnection = async () => {
 		let helloMsg = { clientHello: { ephemeral: ephemeralKeyPair.public } }
 		helloMsg = proto.HandshakeMessage.fromObject(helloMsg)
@@ -486,16 +507,17 @@ export const makeSocket = config => {
 		const keyEnc = noise.processHandshake(handshake, creds.noiseKey)
 		let node
 		if (!creds.me) {
-			node = generateRegistrationNode(creds, config, false)
+			node = generateRegistrationNode(creds, activeConfig, false)
 			logger.info({ node }, 'not logged in, attempting registration...')
 		} else {
-			node = generateLoginNode(creds.me.id, config)
+			node = generateLoginNode(creds.me.id, activeConfig, false)
 			logger.info({ node }, 'logging in...')
 		}
 		const payloadEnc = noise.encrypt(proto.ClientPayload.encode(node).finish())
 		await sendRawMessage(proto.HandshakeMessage.encode({ clientFinish: { static: keyEnc, payload: payloadEnc } }).finish())
 		await noise.finishInit()
 		startKeepAliveRequest()
+		markHandshakeReady()
 	}
 
 	const getAvailablePreKeysOnServer = async () => {
@@ -617,6 +639,7 @@ export const makeSocket = config => {
 			return
 		}
 		closed = true
+		markHandshakeFailed(error || new Boom('Connection Closed', { statusCode: DisconnectReason.connectionClosed }))
 		logger.info({ trace: error?.stack }, error ? 'connection errored' : 'connection closed')
 		clearInterval(keepAliveReq)
 		clearTimeout(qrTimer)
@@ -752,6 +775,9 @@ export const makeSocket = config => {
 		const phone = String(phoneNumber ?? '').replace(/\D/g, '')
 		if (phone.length < 7 || phone.length > 15) throw new Error('Invalid phone number: use the international format, digits only (e.g. 6281234567890)')
 		if (authState.creds.account) throw new Boom('Session is already paired, log out before requesting a new pairing code', { statusCode: 400 })
+		if (closed) throw new Boom('Connection Closed', { statusCode: DisconnectReason.connectionClosed })
+		await waitForSocketOpen()
+		await handshakeReady
 		if (closed || !ws.isOpen) throw new Boom('Connection Closed', { statusCode: DisconnectReason.connectionClosed })
 
 		const previous = { me: authState.creds.me, pairingCode: authState.creds.pairingCode }
@@ -804,9 +830,12 @@ export const makeSocket = config => {
 	ws.on('message', onMessageReceived)
 	ws.on('open', async () => {
 		try {
+			await prepareClientVersion()
+			if (closed) return
 			await validateConnection()
 		} catch (err) {
 			logger.error({ err }, 'error in validating connection')
+			markHandshakeFailed(err)
 			void end(err)
 		}
 	})
@@ -904,6 +933,10 @@ export const makeSocket = config => {
 
 	ws.on('CB:failure', node => {
 		const reason = +(node.attrs.reason || 500)
+		if (reason === 405) {
+			logger.warn({ version: activeConfig.version.join('.') }, 'client version rejected by server, refreshing it for the next connection')
+			rejectWaVersion(activeConfig.version, versionFetchOptions)
+		}
 		void end(new Boom('Connection Failure', { statusCode: reason, data: node.attrs }))
 	})
 	ws.on('CB:ib,,downgrade_webclient', () => {

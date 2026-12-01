@@ -5,7 +5,7 @@ import { createLogger } from './foundation/logger.js'
 
 const logger = createLogger()
 
-const version = [2, 3000, 1047970367]
+const version = [2, 3000, 1054751086]
 
 export const UNAUTHORIZED_CODES = [401, 403, 419]
 export const BIZ_BOT_SUPPORT_PAYLOAD =

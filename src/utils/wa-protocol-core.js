@@ -283,10 +283,12 @@ export function bindWaitForEvent(ev, event) {
 
 export const bindWaitForConnectionUpdate = ev => bindWaitForEvent(ev, 'connection.update')
 
-const baileysVersion = [2, 3000, 1047970367]
+const baileysVersion = [2, 3000, 1054751086]
 
 export const fetchLatestBaileysVersion = async (options = {}) => {
 	const URL = 'https://raw.githubusercontent.com/WhiskeySockets/Baileys/master/src/Defaults/index.ts'
+	const webResult = await fetchLatestWaWebVersion({ dispatcher: options.dispatcher, headers: options.headers })
+	if (webResult.isLatest) return webResult
 	try {
 		const response = await fetch(URL, { dispatcher: options.dispatcher, method: 'GET', headers: options.headers })
 		if (!response.ok) throw new Boom(`Failed to fetch latest Baileys version: ${response.statusText}`, { statusCode: response.status })
@@ -295,6 +297,7 @@ export const fetchLatestBaileysVersion = async (options = {}) => {
 		const versionMatch = text.match(/const version = \[(\d+),\s*(\d+),\s*(\d+)\]/)
 		if (versionMatch) {
 			const version = [parseInt(versionMatch[1]), parseInt(versionMatch[2]), parseInt(versionMatch[3])]
+			if (version[2] < baileysVersion[2]) throw new Error('Upstream version is older than the bundled version')
 			return { version, isLatest: true }
 		}
 		throw new Error('Could not parse version from Defaults/index.ts')
@@ -303,25 +306,122 @@ export const fetchLatestBaileysVersion = async (options = {}) => {
 	}
 }
 
-export const fetchLatestWaWebVersion = async (options = {}) => {
-	try {
-		const defaultHeaders = {
-			'sec-fetch-site': 'none',
-			'user-agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+const WA_WEB_FETCH_HEADERS = {
+	'sec-fetch-site': 'none',
+	'user-agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+}
+
+const toWaWebVersion = revision => {
+	const parsed = Number(revision)
+	return Number.isSafeInteger(parsed) && parsed > 1000000000 ? [2, 3000, parsed] : undefined
+}
+
+const WA_WEB_VERSION_SOURCES = [
+	{
+		url: 'https://web.whatsapp.com/sw.js',
+		parse: text => toWaWebVersion(text.match(/\\?"client_revision\\?":\s*(\d+)/)?.[1])
+	},
+	{
+		url: 'https://web.whatsapp.com/check-update?version=2.3000.0&platform=web',
+		parse: text => {
+			try {
+				return toWaWebVersion(String(JSON.parse(text)?.currentVersion || '').split('.')[2])
+			} catch {
+				return undefined
+			}
 		}
-		const headers = { ...defaultHeaders, ...options.headers }
-		const response = await fetch('https://web.whatsapp.com/sw.js', { ...options, method: 'GET', headers })
-		if (!response.ok) throw new Boom(`Failed to fetch sw.js: ${response.statusText}`, { statusCode: response.status })
-		const data = await response.text()
-		const regex = /\\?"client_revision\\?":\s*(\d+)/
-		const match = data.match(regex)
-		if (!match?.[1]) {
-			return { version: baileysVersion, isLatest: false, error: { message: 'Could not find client revision in the fetched content' } }
-		}
-		return { version: [2, 3000, +match[1]], isLatest: true }
-	} catch (error) {
-		return { version: baileysVersion, isLatest: false, error }
+	},
+	{
+		url: 'https://web.whatsapp.com/',
+		parse: text => toWaWebVersion(text.match(/\\?"client_revision\\?":\s*(\d+)/)?.[1])
 	}
+]
+
+export const fetchLatestWaWebVersion = async (options = {}) => {
+	const { timeoutMs = 3000, headers: extraHeaders, ...fetchOptions } = options
+	const headers = { ...WA_WEB_FETCH_HEADERS, ...extraHeaders }
+	let lastError
+	for (const source of WA_WEB_VERSION_SOURCES) {
+		try {
+			const response = await fetch(source.url, { ...fetchOptions, method: 'GET', headers, signal: AbortSignal.timeout(timeoutMs) })
+			if (!response.ok) throw new Boom(`Failed to fetch ${source.url}: ${response.statusText}`, { statusCode: response.status })
+			const version = source.parse(await response.text())
+			if (version) return { version, isLatest: true }
+			lastError = { message: 'Could not find client revision in the fetched content' }
+		} catch (error) {
+			lastError = error
+		}
+	}
+	return { version: baileysVersion, isLatest: false, error: lastError }
+}
+
+const WA_VERSION_TTL_MS = 30 * 60 * 1000
+const WA_VERSION_RETRY_MS = 60 * 1000
+const WA_VERSION_REJECT_TTL_MS = 30 * 60 * 1000
+
+const waVersionRuntime = { latest: undefined, fetchedAt: 0, failedAt: 0, pending: undefined, rejected: new Map() }
+
+const waVersionKey = version => version.join('.')
+
+const isWaVersionRejected = version => {
+	const key = waVersionKey(version)
+	const rejectedAt = waVersionRuntime.rejected.get(key)
+	if (rejectedAt === undefined) return false
+	if (Date.now() - rejectedAt > WA_VERSION_REJECT_TTL_MS) {
+		waVersionRuntime.rejected.delete(key)
+		return false
+	}
+	return true
+}
+
+const refreshWaVersion = fetchOptions => {
+	if (waVersionRuntime.pending) return waVersionRuntime.pending
+	const task = fetchLatestWaWebVersion(fetchOptions).then(result => {
+		if (result.isLatest) {
+			waVersionRuntime.latest = result.version
+			waVersionRuntime.fetchedAt = Date.now()
+			waVersionRuntime.failedAt = 0
+		} else {
+			waVersionRuntime.failedAt = Date.now()
+		}
+		return result
+	})
+	waVersionRuntime.pending = task
+	task.finally(() => {
+		if (waVersionRuntime.pending === task) waVersionRuntime.pending = undefined
+	})
+	return task
+}
+
+export const resolveWaVersion = async (current, { pinned = false, floor, timeoutMs = 4000, fetchOptions } = {}) => {
+	const stale = !!floor && current[2] < floor[2]
+	if (pinned && !stale && !isWaVersionRejected(current)) return current
+	const now = Date.now()
+	const cacheValid = waVersionRuntime.latest && now - waVersionRuntime.fetchedAt < WA_VERSION_TTL_MS
+	if (!cacheValid) {
+		const recentlyFailed = !waVersionRuntime.pending && now - waVersionRuntime.failedAt < WA_VERSION_RETRY_MS
+		if (!recentlyFailed) {
+			let timer
+			await Promise.race([
+				refreshWaVersion({ ...fetchOptions, timeoutMs }),
+				new Promise(resolve => {
+					timer = setTimeout(resolve, timeoutMs + 500)
+				})
+			])
+			clearTimeout(timer)
+		}
+	}
+	const latest = waVersionRuntime.latest
+	if (latest && !isWaVersionRejected(latest)) return latest
+	if (stale && !isWaVersionRejected(floor)) return floor
+	return current
+}
+
+export const rejectWaVersion = (version, fetchOptions) => {
+	waVersionRuntime.rejected.set(waVersionKey(version), Date.now())
+	waVersionRuntime.fetchedAt = 0
+	waVersionRuntime.failedAt = 0
+	void refreshWaVersion(fetchOptions)
 }
 
 export const generateMdTagPrefix = () => {
@@ -927,7 +1027,7 @@ const getClientPayload = (config, android) => {
 	return payload
 }
 
-export const generateLoginNode = (userJid, config, android = isAndroidBrowser(config.browser)) => {
+export const generateLoginNode = (userJid, config, android = false) => {
 	const { user, device } = jidDecode(userJid)
 	const payload = { ...getClientPayload(config, android), passive: true, pull: true, username: +user, device, lidDbMigrated: false }
 	return proto.ClientPayload.fromObject(payload)
@@ -939,7 +1039,7 @@ const getPlatformType = platform => {
 	return proto.DeviceProps.PlatformType[platformType] || proto.DeviceProps.PlatformType.CHROME
 }
 
-export const generateRegistrationNode = ({ registrationId, signedPreKey, signedIdentityKey }, config, android = isAndroidBrowser(config.browser)) => {
+export const generateRegistrationNode = ({ registrationId, signedPreKey, signedIdentityKey }, config, android = false) => {
 	const appVersionBuf = createHash('md5').update(config.version.join('.')).digest()
 	const companion = {
 		os: config.browser[0],
