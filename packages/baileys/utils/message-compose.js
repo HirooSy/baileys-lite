@@ -15,7 +15,7 @@ import {
 	WAMessageStatus,
 	WAProto
 } from '../constants.js'
-import { isLidUser, isPnUser, isJidGroup, isJidNewsletter, isJidStatusBroadcast, jidNormalizedUser } from '../binary/wa-binary.js'
+import { isLidUser, isPnUser, isJidBot, isJidGroup, isJidMetaAI, isJidNewsletter, isJidStatusBroadcast, jidNormalizedUser } from '../binary/wa-binary.js'
 import { sha256, generateMessageIDV2, getKeyAuthor, unixTimestampSeconds, shouldIncludeReportingToken } from './wa-protocol-core.js'
 import {
 	downloadContentFromMessage,
@@ -26,6 +26,7 @@ import {
 	getImageProcessingLibrary,
 	getRawMediaUploadData,
 	getStream,
+	getVideoMetadata,
 	toBuffer
 } from './media.js'
 
@@ -506,7 +507,9 @@ export const prepareWAMessageMedia = async (message, options) => {
 	const requiresThumbnailComputation = (mediaType === 'image' || mediaType === 'video') && typeof uploadData['jpegThumbnail'] === 'undefined'
 	const requiresWaveformProcessing = mediaType === 'audio' && uploadData.ptt === true && typeof uploadData.waveform === 'undefined'
 	const requiresAudioBackground = options.backgroundColor && mediaType === 'audio' && uploadData.ptt === true
-	const requiresOriginalForSomeProcessing = requiresDurationComputation || requiresThumbnailComputation
+	const requiresVideoMetadata = mediaType === 'video' && (typeof uploadData.seconds === 'undefined' || typeof uploadData.width === 'undefined' || typeof uploadData.height === 'undefined')
+	const requiresAnimationDetection = mediaType === 'sticker' && typeof uploadData.isAnimated === 'undefined'
+	const requiresOriginalForSomeProcessing = requiresDurationComputation || requiresThumbnailComputation || requiresWaveformProcessing || requiresVideoMetadata || requiresAnimationDetection
 
 	const { mediaKey, encFilePath, originalFilePath, fileEncSha256, fileSha256, fileLength } = await encryptedStream(
 		uploadData.media,
@@ -539,6 +542,19 @@ export const prepareWAMessageMedia = async (message, options) => {
 				if (requiresWaveformProcessing) {
 					uploadData.waveform = await getAudioWaveform(originalFilePath, logger)
 					logger?.debug('processed waveform')
+				}
+				if (requiresVideoMetadata) {
+					const metadata = await getVideoMetadata(originalFilePath)
+					if (metadata) {
+						uploadData.seconds ??= metadata.seconds
+						if (typeof uploadData.width === 'undefined' && typeof uploadData.height === 'undefined') {
+							uploadData.width = metadata.width
+							uploadData.height = metadata.height
+						}
+					}
+				}
+				if (requiresAnimationDetection) {
+					uploadData.isAnimated = isAnimatedWebP(await fs.readFile(originalFilePath))
 				}
 				if (requiresAudioBackground) {
 					uploadData.backgroundArgb = await assertColor(options.backgroundColor)
@@ -583,7 +599,6 @@ export const prepareWAMessageMedia = async (message, options) => {
 }
 
 const prepareProductMessage = async (message, options) => {
-	if (!message.businessOwnerJid) throw new Boom('"businessOwnerJid" is missing from the content', { statusCode: 400 })
 	const { imageMessage } = await prepareWAMessageMedia({ image: message.image || message.product.productImage }, options)
 	const { image, ...content } = message
 	content.product = { currencyCode: 'IDR', priceAmount1000: 1000, title: LIBRARY_NAME, ...message.product, productImage: imageMessage }
@@ -972,6 +987,205 @@ const getContextInfoHolder = m => {
 	return holder
 }
 
+const MAX_STICKER_SOUND_BYTES = 1_000_000
+const MAX_STICKER_SOUND_SECONDS = 30
+
+const canCarryStickerSound = jid => !jid || !(isJidNewsletter(jid) || isJidStatusBroadcast(jid) || isJidBot(jid) || isJidMetaAI(jid))
+
+const detectSoundMimetype = sound => {
+	if (sound.toString('latin1', 0, 4) === 'OggS' && sound.subarray(0, 512).includes('OpusHead')) return 'audio/ogg; codecs=opus'
+	if (sound.toString('latin1', 4, 8) === 'ftyp') return 'audio/mp4'
+}
+
+const readStickerSound = async (sound, opts) => {
+	const { stream } = await getStream(sound, opts)
+	const chunks = []
+	let length = 0
+	for await (const chunk of stream) {
+		length += chunk.length
+		if (length > MAX_STICKER_SOUND_BYTES) throw new Boom('Sticker sound must not be larger than 1 MB', { statusCode: 400 })
+		chunks.push(Buffer.from(chunk))
+	}
+	const audio = Buffer.concat(chunks)
+	const mimetype = detectSoundMimetype(audio)
+	if (!mimetype) throw new Boom('Sticker sound must be Ogg Opus or MP4/M4A audio', { statusCode: 400 })
+	const duration = await getAudioDuration(audio)
+	if (!duration || duration > MAX_STICKER_SOUND_SECONDS) {
+		throw new Boom(`Sticker sound must be readable and at most ${MAX_STICKER_SOUND_SECONDS} seconds long`, { statusCode: 400, data: { duration } })
+	}
+	return { audio, mimetype, seconds: Math.ceil(duration) }
+}
+
+const wrapSoundSticker = content => {
+	const { stickerMessage, ...rest } = content
+	return stickerMessage?.audioMessage ? { ...rest, audioStickerMessage: { message: { stickerMessage } } } : content
+}
+
+const countHeaderMedia = header => [header.image, header.video, header.document, header.location].filter(media => media !== undefined).length
+
+const prepareHeaderMedia = async (header, options) => {
+	if (countHeaderMedia(header) > 1) throw new Boom('A header can carry only one of image, video, document or location', { statusCode: 400 })
+	if (header.image) return { type: 'IMAGE', media: { imageMessage: (await prepareWAMessageMedia({ image: header.image }, options)).imageMessage } }
+	if (header.video) return { type: 'VIDEO', media: { videoMessage: (await prepareWAMessageMedia({ video: header.video }, options)).videoMessage } }
+	if (header.document) {
+		if (!header.mimetype) throw new Boom('A document header needs a mimetype', { statusCode: 400 })
+		const { documentMessage } = await prepareWAMessageMedia({ document: header.document, mimetype: header.mimetype, fileName: header.fileName }, options)
+		return { type: 'DOCUMENT', media: { documentMessage } }
+	}
+	if (header.location) return { type: 'LOCATION', media: { locationMessage: header.location } }
+	return undefined
+}
+
+const buildInteractiveHeaderMessage = async (header, options) => {
+	const count = countHeaderMedia(header)
+	if (count > 1) throw new Boom('An interactive header can carry only one of image, video, document or location', { statusCode: 400 })
+	const result = { title: header.title, subtitle: header.subtitle, hasMediaAttachment: count === 1 }
+	if (header.image) {
+		result.imageMessage = (await prepareWAMessageMedia({ image: header.image }, options)).imageMessage
+	} else if (header.video) {
+		result.videoMessage = (await prepareWAMessageMedia({ video: header.video }, options)).videoMessage
+	} else if (header.document) {
+		if (!header.mimetype) throw new Boom('A document header needs a mimetype', { statusCode: 400 })
+		result.documentMessage = (await prepareWAMessageMedia({ document: header.document, mimetype: header.mimetype, fileName: header.fileName }, options)).documentMessage
+	} else if (header.location) {
+		result.locationMessage = header.location
+	} else if (header.jpegThumbnail) {
+		result.jpegThumbnail = header.jpegThumbnail
+	}
+	return result
+}
+
+const buildReplyButtonList = buttons => {
+	if (!buttons.length) throw new Boom('buttons must not be empty', { statusCode: 400 })
+	return buttons.map(button => ('text' in button && 'id' in button)
+		? { buttonId: button.id, buttonText: { displayText: button.text }, type: ButtonType.RESPONSE }
+		: { type: ButtonType.RESPONSE, ...button })
+}
+
+const buildReplyButtonsMessage = async (options, prepOptions) => {
+	const message = {
+		contentText: options.body,
+		footerText: options.footer,
+		buttons: buildReplyButtonList(options.buttons),
+		headerType: ButtonHeaderType.EMPTY
+	}
+	const header = options.header && (await prepareHeaderMedia(options.header, prepOptions))
+	if (header) {
+		Object.assign(message, header.media)
+		message.headerType = ButtonHeaderType[header.type]
+	} else if (options.header?.title) {
+		message.text = options.header.title
+		message.headerType = ButtonHeaderType.TEXT
+	}
+	return message
+}
+
+const buildTemplateButtonList = buttons => {
+	if (!buttons.length) throw new Boom('templateButtons must not be empty', { statusCode: 400 })
+	return buttons.map((button, index) => {
+		if (!('type' in button)) return { index, ...button }
+		switch (button.type) {
+			case 'quick_reply': return { index, quickReplyButton: { displayText: button.text, id: button.id } }
+			case 'url': return { index, urlButton: { displayText: button.text, url: button.url } }
+			case 'call': return { index, callButton: { displayText: button.text, phoneNumber: button.phoneNumber } }
+		}
+	})
+}
+
+const buildTemplateMessageContent = async (options, prepOptions) => {
+	const template = {
+		hydratedContentText: options.body,
+		hydratedFooterText: options.footer,
+		hydratedButtons: buildTemplateButtonList(options.buttons),
+		templateId: options.templateId
+	}
+	const header = options.header && (await prepareHeaderMedia(options.header, prepOptions))
+	if (header) Object.assign(template, header.media)
+	else if (options.header?.title) template.hydratedTitleText = options.header.title
+	return { hydratedTemplate: template, hydratedFourRowTemplate: template, templateId: options.templateId }
+}
+
+const buildListMessageContent = list => {
+	if (!list.sections.some(section => section.rows.length)) throw new Boom('A list needs at least one row', { statusCode: 400 })
+	return {
+		title: list.title,
+		description: list.body,
+		buttonText: list.buttonText,
+		footerText: list.footer,
+		listType: ListType.SINGLE_SELECT,
+		sections: list.sections.map(section => ({
+			title: section.title,
+			rows: section.rows.map(row => ({ rowId: row.id ?? row.rowId, title: row.title, description: row.description }))
+		}))
+	}
+}
+
+const buildNativeFlowButtonContent = button => {
+	if (!('type' in button)) return { name: button.name, buttonParamsJson: button.buttonParamsJson ?? JSON.stringify(button.params ?? {}) }
+	switch (button.type) {
+		case 'quick_reply': return { name: 'quick_reply', buttonParamsJson: JSON.stringify({ display_text: button.text, id: button.id }) }
+		case 'cta_url': return { name: 'cta_url', buttonParamsJson: JSON.stringify({ display_text: button.text, url: button.url, ...(button.merchantUrl ? { merchant_url: button.merchantUrl } : {}) }) }
+		case 'cta_call': return { name: 'cta_call', buttonParamsJson: JSON.stringify({ display_text: button.text, phone_number: button.phoneNumber }) }
+		case 'cta_copy': return { name: 'cta_copy', buttonParamsJson: JSON.stringify({ display_text: button.text, copy_code: button.code }) }
+		case 'single_select':
+			if (!button.sections.some(section => section.rows.length)) throw new Boom('single_select needs at least one row', { statusCode: 400 })
+			return {
+				name: 'single_select',
+				buttonParamsJson: JSON.stringify({
+					title: button.title,
+					sections: button.sections.map(section => ({
+						title: section.title,
+						...(section.highlightLabel ? { highlight_label: section.highlightLabel } : {}),
+						rows: section.rows.map(row => ({ header: row.header ?? '', title: row.title, description: row.description ?? '', id: row.id }))
+					}))
+				})
+			}
+		case 'send_location': return { name: 'send_location', buttonParamsJson: JSON.stringify(button.text ? { display_text: button.text } : {}) }
+	}
+}
+
+const buildInteractiveMessageContent = async (options, prepOptions) => {
+	if (!!options.nativeFlow === !!options.carousel) throw new Boom('Set exactly one of interactive.nativeFlow or interactive.carousel', { statusCode: 400 })
+	const message = {}
+	if (options.header) message.header = await buildInteractiveHeaderMessage(options.header, prepOptions)
+	if (options.body !== undefined) message.body = { text: options.body }
+	if (options.footer !== undefined) message.footer = { text: options.footer }
+	if (options.nativeFlow) {
+		message.nativeFlowMessage = {
+			buttons: options.nativeFlow.buttons.map(buildNativeFlowButtonContent),
+			messageParamsJson: options.nativeFlow.messageParamsJson,
+			messageVersion: options.nativeFlow.messageVersion ?? 1
+		}
+	} else {
+		const { cards } = options.carousel
+		if (!cards.length) throw new Boom('A carousel needs at least one card', { statusCode: 400 })
+		message.carouselMessage = {
+			cards: await Promise.all(cards.map(async card => {
+				const header = await buildInteractiveHeaderMessage(card.header, prepOptions)
+				if (!header.imageMessage && !header.videoMessage) throw new Boom('Each carousel card needs an image or video header', { statusCode: 400 })
+				return {
+					header,
+					body: card.body !== undefined ? { text: card.body } : undefined,
+					footer: card.footer !== undefined ? { text: card.footer } : undefined,
+					nativeFlowMessage: { buttons: card.buttons.map(buildNativeFlowButtonContent), messageVersion: 1 }
+				}
+			})),
+			carouselCardType: options.carousel.cardType,
+			messageVersion: options.carousel.messageVersion ?? 1
+		}
+	}
+	return message
+}
+
+const buildNativeFlowResponseContent = options => ({
+	body: { text: options.body ?? '' },
+	nativeFlowResponseMessage: {
+		name: options.name,
+		paramsJson: options.paramsJson ?? JSON.stringify(options.params ?? {}),
+		version: options.version ?? 1
+	}
+})
+
 export const generateWAMessageContent = async (message, options) => {
 	let m = {}
 	if (hasNonNullishProperty(message, 'raw')) {
@@ -1086,7 +1300,8 @@ export const generateWAMessageContent = async (message, options) => {
 			m.templateButtonReplyMessage = {
 				selectedDisplayText: message.buttonReply.displayText,
 				selectedId: message.buttonReply.id,
-				selectedIndex: message.buttonReply.index
+				selectedIndex: message.buttonReply.index,
+				selectedCarouselCardIndex: message.buttonReply.carouselCardIndex
 			}
 		} else if (message.type === 'plain') {
 			m.buttonsResponseMessage = {
@@ -1096,15 +1311,34 @@ export const generateWAMessageContent = async (message, options) => {
 			}
 		}
 	} else if (hasNonNullishProperty(message, 'listReply')) {
-		m.listResponseMessage = {
+	m.listResponseMessage = message.listReply.singleSelectReply
+		? { listType: proto.Message.ListResponseMessage.ListType.SINGLE_SELECT, ...message.listReply }
+		: {
 			description: message.listReply.description,
 			listType: proto.Message.ListResponseMessage.ListType.SINGLE_SELECT,
 			singleSelectReply: { selectedRowId: message.listReply.id },
 			title: message.listReply.title
 		}
-	} else if (hasOptionalProperty(message, 'ptv') && message.ptv) {
-		const { videoMessage } = await prepareWAMessageMedia({ video: message.video }, options)
-		m.ptvMessage = videoMessage
+} else if (hasNonNullishProperty(message, 'replyButtons')) {
+	m.buttonsMessage = await buildReplyButtonsMessage(message.replyButtons, options)
+} else if (hasNonNullishProperty(message, 'template')) {
+	m.templateMessage = await buildTemplateMessageContent(message.template, options)
+} else if (hasNonNullishProperty(message, 'list')) {
+	m.listMessage = buildListMessageContent(message.list)
+} else if (hasNonNullishProperty(message, 'interactive')) {
+	m.interactiveMessage = await buildInteractiveMessageContent(message.interactive, options)
+} else if (hasNonNullishProperty(message, 'nativeFlowResponse')) {
+	m.interactiveResponseMessage = buildNativeFlowResponseContent(message.nativeFlowResponse)
+} else if (hasNonNullishProperty(message, 'sticker') && message.sound) {
+	const { sound, ...sticker } = message
+	if (!canCarryStickerSound(options.jid)) throw new Boom('Stickers with sound cannot be sent to channels, statuses or bots', { statusCode: 400 })
+	const { audio, ...soundInfo } = await readStickerSound(sound, options.options)
+	const [prepared, { audioMessage }] = await Promise.all([
+		prepareWAMessageMedia(sticker, options),
+		prepareWAMessageMedia({ audio, ...soundInfo }, options)
+	])
+	prepared.stickerMessage.audioMessage = audioMessage
+	m = prepared
 	} else if (hasNonNullishProperty(message, 'product')) {
 		m.productMessage = await prepareProductMessage(message, options)
 	} else if (hasNonNullishProperty(message, 'event')) {
@@ -1124,38 +1358,44 @@ export const generateWAMessageContent = async (message, options) => {
 		m.eventMessage.isScheduleCall = message.event.isScheduleCall ?? false
 		m.eventMessage.location = message.event.location
 	} else if (hasNonNullishProperty(message, 'poll')) {
-		message.poll.selectableCount ||= 0
-		message.poll.toAnnouncementGroup ||= false
-		if (!Array.isArray(message.poll.values)) throw new Boom('Invalid poll values', { statusCode: 400 })
-		if (message.poll.selectableCount < 0 || message.poll.selectableCount > message.poll.values.length) {
-			throw new Boom(`poll.selectableCount in poll should be >= 0 and <= ${message.poll.values.length}`, { statusCode: 400 })
-		}
-		const pollCreationMessage = {
-			name: message.poll.name,
-			selectableOptionsCount: message.poll.selectableCount,
-			options: message.poll.values.map(optionName => ({ optionName })),
-			endTime: message.poll.endDate ? message.poll.endDate.getTime() : undefined,
-			hideParticipantName: message.poll.hideVoter ?? false,
-			allowAddOption: message.poll.canAddOption ?? false
-		}
-		if (message.poll.toAnnouncementGroup) {
-			m.pollCreationMessageV2 = pollCreationMessage
-		} else if (message.poll.pollType === 1) {
-			if (!message.poll.correctAnswer) throw new Boom('No "correctAnswer" provided for quiz', { statusCode: 400 })
-			m.pollCreationMessageV5 = {
-				...pollCreationMessage,
-				correctAnswer: { optionName: message.poll.correctAnswer.toString() },
-				pollType: 1,
-				selectableOptionsCount: 1
-			}
-		} else if (message.poll.hideVoter) {
-			m.pollCreationMessageV6 = pollCreationMessage
-		} else if (message.poll.selectableCount === 1) {
-			m.pollCreationMessageV3 = pollCreationMessage
-		} else {
-			m.pollCreationMessage = pollCreationMessage
-		}
-		m.messageContextInfo = { messageSecret: message.poll.messageSecret || randomBytes(32) }
+	message.poll.selectableCount ||= 0
+	message.poll.toAnnouncementGroup ||= false
+	if (!Array.isArray(message.poll.values)) throw new Boom('Invalid poll values', { statusCode: 400 })
+	if (message.poll.selectableCount < 0 || message.poll.selectableCount > message.poll.values.length) {
+		throw new Boom(`poll.selectableCount in poll should be >= 0 and <= ${message.poll.values.length}`, { statusCode: 400 })
+	}
+	const { contentType, optionImageHashes } = message.poll
+	if ((contentType === 'IMAGE' || optionImageHashes) && (contentType !== 'IMAGE' || optionImageHashes?.length !== message.poll.values.length || message.poll.values.some((_, index) => optionImageHashes[index]?.length !== 32))) {
+		throw new Boom('Provide one SHA-256 image digest per image poll option', { statusCode: 400 })
+	}
+	const pollCreationMessage = {
+		name: message.poll.name,
+		selectableOptionsCount: message.poll.selectableCount,
+		pollContentType: contentType && proto.Message.PollContentType[contentType],
+		options: message.poll.values.map((optionName, index) => {
+			const imageHash = optionImageHashes?.[index]
+			if (!imageHash) return { optionName }
+			const nameHash = sha256(Buffer.from(optionName)).toString('hex')
+			const optionHash = sha256(Buffer.from(nameHash + Buffer.from(imageHash).toString('base64'))).toString('hex')
+			return { optionName, optionHash }
+		}),
+		endTime: message.poll.endDate ? message.poll.endDate.getTime() : undefined,
+		hideParticipantName: message.poll.hideVoter ?? false,
+		allowAddOption: message.poll.canAddOption ?? false
+	}
+	if (message.poll.toAnnouncementGroup) {
+		m.pollCreationMessageV2 = pollCreationMessage
+	} else if (message.poll.pollType === 1) {
+		if (!message.poll.correctAnswer) throw new Boom('No "correctAnswer" provided for quiz', { statusCode: 400 })
+		m.pollCreationMessageV5 = { ...pollCreationMessage, correctAnswer: { optionName: message.poll.correctAnswer.toString() }, pollType: 1, selectableOptionsCount: 1 }
+	} else if (message.poll.hideVoter) {
+		m.pollCreationMessageV6 = pollCreationMessage
+	} else if (message.poll.selectableCount === 1 || contentType === 'IMAGE') {
+		m.pollCreationMessageV3 = pollCreationMessage
+	} else {
+		m.pollCreationMessage = pollCreationMessage
+	}
+	m.messageContextInfo = { messageSecret: message.poll.messageSecret || randomBytes(32) }
 	} else if (hasNonNullishProperty(message, 'pollResult')) {
 		const pollResultSnapshotMessage = {
 			name: message.pollResult.name,
@@ -1190,7 +1430,9 @@ export const generateWAMessageContent = async (message, options) => {
 		}
 		delete m.orderMessage.orderText
 	} else if (hasNonNullishProperty(message, 'album')) {
-		if (!Array.isArray(message.album)) throw new Boom('Invalid album type. Expected an array.', { statusCode: 400 })
+	if (!Array.isArray(message.album)) {
+		m.albumMessage = { expectedImageCount: message.album.expectedImageCount, expectedVideoCount: message.album.expectedVideoCount }
+	} else {
 		let videoCount = 0
 		let imageCount = 0
 		for (const item of message.album) {
@@ -1202,6 +1444,7 @@ export const generateWAMessageContent = async (message, options) => {
 		}
 		if (videoCount + imageCount < 2) throw new Boom('Minimum provide 2 media to upload album message', { statusCode: 400 })
 		m.albumMessage = { expectedImageCount: imageCount, expectedVideoCount: videoCount }
+	}
 	} else if (hasNonNullishProperty(message, 'sharePhoneNumber')) {
 		m.protocolMessage = { type: proto.Message.ProtocolMessage.Type.SHARE_PHONE_NUMBER }
 	} else if (hasNonNullishProperty(message, 'requestPhoneNumber')) {
@@ -1428,6 +1671,7 @@ export const generateWAMessageContent = async (message, options) => {
 		m = { templateMessage: { interactiveMessageTemplate: m.interactiveMessage, templateId: message.id || 'template-' + Date.now() } }
 		delete message.interactiveAsTemplate
 	}
+	m = wrapSoundSticker(m)
 	if (hasOptionalProperty(message, 'ephemeral') && !!message.ephemeral) {
 		m = { ephemeralMessage: { message: m } }
 		delete message.ephemeral

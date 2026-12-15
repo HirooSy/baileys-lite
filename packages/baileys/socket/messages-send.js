@@ -520,7 +520,7 @@ export const makeMessagesSocket = (config) => {
         }
         await authState.keys.transaction(async () => {
             const innerMessage = normalizeMessageContent(message);
-            const mediaType = getMediaType(innerMessage);
+            const mediaType = isNewsletter ? getMediaType(innerMessage) : getEncMediaType(innerMessage);
             if (mediaType) {
                 extraAttrs['mediatype'] = mediaType;
             }
@@ -1358,6 +1358,34 @@ export const makeMessagesSocket = (config) => {
                     ...options,
                     messageId: options.messageId || generateMessageIDV2(userJid)
                 });
+                const association = content.association;
+                const albumParentKey = content.albumParentKey;
+                if (association && albumParentKey) {
+                    throw new Boom('Use either association or albumParentKey', { statusCode: 400 });
+                }
+                const associationParent = association?.parent;
+                const associationParentKey = associationParent ? ('key' in associationParent ? associationParent.key : associationParent) : albumParentKey;
+                let associationType;
+                if (association) {
+                    const { type } = association;
+                    const isImageContent = 'image' in content;
+                    const isVideoContent = 'video' in content;
+                    if (type === 'MEDIA_POLL' && !isImageContent) {
+                        throw new Boom('Association type MEDIA_POLL requires image content', { statusCode: 400 });
+                    }
+                    if (type === 'MEDIA_ALBUM' && !isImageContent && !isVideoContent) {
+                        throw new Boom('Association type MEDIA_ALBUM requires image or video content', { statusCode: 400 });
+                    }
+                    associationType = AssociationType[type];
+                    if (typeof associationType !== 'number') {
+                        throw new Boom(`Unknown association type ${type}`, { statusCode: 400 });
+                    }
+                } else if (albumParentKey) {
+                    associationType = AssociationType.MEDIA_ALBUM;
+                }
+                if (associationType !== undefined && associationParentKey) {
+                    associateMessage(fullMsg, associationType, associationParentKey);
+                }
                 const isNewsletter = isJidNewsletter(jid);
                 const isEventMsg = 'event' in content && !!content.event;
                 const isDeleteMsg = 'delete' in content && !!content.delete;
@@ -1371,7 +1399,7 @@ export const makeMessagesSocket = (config) => {
                 const additionalAttributes = { ...(options.additionalAttributes || {}) };
                 const additionalNodes = [...(options.additionalNodes || [])];
                 const albumMessages = [];
-                if (content.album) {
+                if (Array.isArray(content.album)) {
                     for (const albumMedia of content.album) {
                         const albumMsg = await generateWAMessage(jid, albumMedia, {
                             logger,
@@ -1431,7 +1459,7 @@ export const makeMessagesSocket = (config) => {
                         tag: 'meta',
                         attrs: {
                             polltype: isQuizMsg ? 'quiz_creation' : 'creation',
-                            contenttype: isPollMsg && isNewsletter ? 'text' : undefined
+                            contenttype: isPollMsg && isNewsletter ? (content.poll.contentType === 'IMAGE' ? 'image' : 'text') : undefined
                         },
                         content: undefined
                     });
@@ -1527,5 +1555,67 @@ export const makeMessagesSocket = (config) => {
     fullSock.aiRich = () => new AIRichBuilder(fullSock);
     return fullSock;
 };
+
+function getEncMediaType(message, depth = 0) {
+    if (!message || depth > 10)
+        return undefined;
+    const wrapped = message.deviceSentMessage || message.ephemeralMessage || message.groupMentionedMessage || message.viewOnceMessageV2Extension || message.viewOnceMessage || message.viewOnceMessageV2 || message.documentWithCaptionMessage || message.spoilerMessage || message.botInvokeMessage || message.associatedChildMessage || message.pollCreationOptionImageMessage;
+    if (wrapped)
+        return getEncMediaType(wrapped.message, depth + 1);
+    if (message.imageMessage)
+        return 'image';
+    if (message.stickerMessage)
+        return 'sticker';
+    if (message.stickerPackMessage || message.audioStickerPackMessage)
+        return 'sticker_pack';
+    if (message.lottieStickerMessage || message.audioStickerMessage)
+        return 'sticker';
+    if (message.locationMessage)
+        return message.locationMessage.isLive ? 'livelocation' : 'location';
+    if (message.liveLocationMessage)
+        return 'livelocation';
+    if (message.contactMessage)
+        return 'vcard';
+    if (message.contactsArrayMessage)
+        return 'contact_array';
+    if (message.documentMessage)
+        return 'document';
+    if (message.audioMessage)
+        return message.audioMessage.ptt ? 'ptt' : 'audio';
+    if (message.videoMessage)
+        return message.videoMessage.gifPlayback ? 'gif' : 'video';
+    if (message.ptvMessage)
+        return 'ptv';
+    if (message.buttonsResponseMessage)
+        return 'buttons_response';
+    if (message.listMessage)
+        return 'list';
+    if (message.listResponseMessage)
+        return 'list_response';
+    if (message.orderMessage)
+        return 'order';
+    if (message.productMessage)
+        return 'product';
+    if (message.groupInviteMessage || message.eventInviteMessage)
+        return 'url';
+    if (message.interactiveResponseMessage)
+        return 'native_flow_response';
+    if (message.messageHistoryBundle)
+        return 'group_history';
+    if (message.albumMessage)
+        return 'collection';
+    const container = message.questionMessage || message.questionReplyMessage || message.newsletterAdminProfileMessage;
+    return container ? getEncMediaType(container.message, depth + 1) : undefined;
+}
+function associateMessage(message, associationType, parentKey) {
+    const { messageContextInfo, ...payload } = message.message;
+    const childContext = { ...messageContextInfo, messageAssociation: { associationType, parentMessageKey: parentKey } };
+    if (associationType === AssociationType.MEDIA_POLL) {
+        message.message = { pollCreationOptionImageMessage: { message: payload }, messageContextInfo: childContext };
+    }
+    else {
+        message.message.messageContextInfo = childContext;
+    }
+}
 
 export { AssociationType, BIZ_BOT_SUPPORT_PAYLOAD, isJidBot, isJidMetaAI, PSA_WID, shouldSendNewTcToken, resolveIssuanceJid, resolveTcTokenJid, isTcTokenExpired, buildMergedTcTokenIndexWrite, assertMeId, delay, isHostedLidUser, isHostedPnUser, isLidUser, isPnUser, generateParticipantHashV2, hasValidAlbumMedia, encodeNewsletterMessage, DEF_MEDIA_HOST, makeMutex }

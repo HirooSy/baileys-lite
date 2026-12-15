@@ -229,6 +229,18 @@ export async function getAudioDuration(buffer) {
 	return probed > 0 ? probed : undefined
 }
 
+export async function getVideoMetadata(input) {
+	const info = await probeNative(input)
+	const stream = info?.streams?.find(s => s.type === 'video')
+	if (!stream) return undefined
+	const duration = info.format?.duration > 0 ? info.format.duration : stream.duration
+	const metadata = {}
+	if (duration > 0) metadata.seconds = Math.ceil(duration)
+	if (stream.width) metadata.width = stream.width
+	if (stream.height) metadata.height = stream.height
+	return metadata.seconds || metadata.width ? metadata : undefined
+}
+
 export async function getAudioWaveform(buffer, logger) {
 	try {
 		let audioData
