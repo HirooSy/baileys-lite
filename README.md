@@ -26,6 +26,20 @@
 npm install @hiroosy/baileys-lite
 ```
 
+## Project Structure
+
+```
+packages/
+  baileys/     socket, auth state, messages, binary codec, WAM, utilities
+  core/        crypto, curve25519, cache, logger, SQL auth store, audio and image helpers
+  libsignal/   Signal protocol: sessions, ciphers, key helpers
+  proto/       WhatsApp protobuf schema (WAProto)
+  voip/        voice calls, group calls, and call links
+  ffmpeg/      pure JavaScript media probe, decode and transcode
+```
+
+`@hiroosy/baileys-lite` loads `packages/baileys`, and `@hiroosy/baileys-lite/voip` loads `packages/voip`.
+
 ## Quick Start
 
 ```javascript
@@ -519,88 +533,115 @@ await sock.sendMessage([contactJid1, contactJid2], { text: 'Status update text' 
 
 ## Call
 
-Calls use the built-in media engine, so FFmpeg is not needed. Audio files and audio URLs work, but video does not: video files are rejected, and video calls start without outgoing video. Audio the engine cannot decode (AAC, Vorbis) is rejected too. Create one `Voip` per socket once it is open. After a reconnect there is a new socket, so create a new `Voip`. The same `Voip` handles 1:1 calls, group calls, and call links.
+Voice calls on top of the socket. Calls use the built-in media engine, so FFmpeg is not needed. Audio files and audio URLs work, but video does not. One `Voip` handles 1:1 calls, group calls, and call links.
 
-<details> <summary>Quick start</summary>
+### Install
 
 ```javascript
 import Voip from '@hiroosy/baileys-lite/voip'
-
-const voip = new Voip(sock, {
-  voipLogLevel: 'warn',         // trace | debug | info | warn | error
-  tmpDir: './tmp',              // temp folder for downloads
-  maxConcurrentCalls: 1         // see Multi Call
-})
-
-const call = await voip.call('628123456789', './song.mp3')
-
-await call.hangup() // or call.end()
-
-// ring only, no media
-await voip.call('628123456789')
 ```
 
-</details>
+Calls ship with `@hiroosy/baileys-lite`, so no extra package is needed.
 
-<details> <summary>Media & Playlist</summary>
+### Create a Voip
 
 ```javascript
-await voip.call(jid, './song.mp3')                    // local file
-await voip.call(jid, 'https://example.com/song.mp3')  // audio url is downloaded first (max 50MB)
+const voip = new Voip(sock, {
+  voipLogLevel: 'warn',
+  tmpDir: './tmp'
+})
+```
+
+Create one `Voip` per socket once it is open. After a reconnect there is a new socket, so create a new `Voip`.
+
+- `voipLogLevel` is one of `trace`, `debug`, `info`, `warn` (default), or `error`.
+- `tmpDir` is the folder for downloaded audio.
+- `maxConcurrentCalls` limits how many calls run at once. It is unlimited by default. See Multiple calls.
+
+### Answer calls
+
+```javascript
+await voip.listen()
+
+voip.on('call_incoming', async call => {
+  console.log('incoming from', call.peerJid, call.callId)
+  await voip.acceptCall(call.callId)
+})
+
+voip.on('call_ended', call => console.log('ended', call.callId))
+
+await voip.rejectCall(callId)
+await voip.hangup(callId)
+```
+
+`listen()` registers the call handlers and is safe to call twice. `rejectCall()` declines a call, and `hangup()` ends one.
+
+`voip.incoming()` returns the ringing incoming calls. It is a method, not a getter.
+
+`voip.coordinator` is the raw engine, with methods such as `feedLiveAudio` and `setExternalAudioMode`.
+
+The call events on `voip` are `call_incoming`, `call_state`, `call_ended`, `call_peer_mute`, `call_inbound_audio`, `call_inbound_video`, `call_hand_raise`, `call_reaction`, `call_screen_share`, `call_video_state`, `call_outbound_audio_finished`, `call_error`, `call_reconnecting`, `call_reconnected`, `call_group_state`, `call_waiting_room`, and `call_participant_audio`.
+
+### Place a call
+
+```javascript
+const call = await voip.call('628123456789', './song.mp3')
+await call.hangup()
+```
+
+`call.end()` works the same as `call.hangup()`. Calling `voip.call(jid)` without media only rings. `jid` can be a number or a jid, and non-digits are removed.
+
+### Media and playlists
+
+```javascript
+await voip.call(jid, './song.mp3')
+await voip.call(jid, 'https://example.com/song.mp3')
 await voip.call(jid, { audio: './voice.ogg' })
 
-// audio: mp3, wav, flac, opus. Video files are not supported.
-
-// playlist, items play in order
 const list = await voip.call(
   jid,
   ['./intro.mp3', 'https://example.com/outro.mp3'],
   null,
   {
-    loop: false,           // repeat the playlist
-    autoEndCall: true      // hang up when the playlist ends
+    loop: false,
+    autoEndCall: true
   }
 )
 ```
 
-`jid` can be a number or a jid, non-digits are removed.
+A string is a local file or an audio URL. A URL is downloaded first, up to 50 MB. Audio can be mp3, wav, flac, or opus. Video files are not supported.
 
-</details>
+Playlist items play in order. `loop` repeats the playlist, and `autoEndCall` hangs up when the playlist ends.
 
-<details> <summary>Controls</summary>
+### Controls
 
 ```javascript
-await call.silent(true)       // silence audio
-await call.silent(false)      // resume
-await call.silent()           // toggle
+await call.silent(true)
+await call.silent(false)
+await call.silent()
 console.log(call.isSilenced)
 
-call.mute(true)               // mic only
+call.mute(true)
 call.raiseHand(true)
-call.react('👍')              // false if not connected yet
-await call.shareScreen(true)  // needs video, 1:1 only
+call.react('👍')
+await call.shareScreen(true)
 await call.shareScreen(false)
-
-const result = await call.upgradeToVideo()
-// 'accepted' | 'rejected' | 'rejected_by_timeout' | 'error' | 'timeout' | 'cancelled'
 ```
 
-`shareScreen` only tells the peer a screen is shared. The picture is whatever you feed to `voip.coordinator.feedLiveVideo()`.
+`silent()` without an argument toggles silence. `mute()` mutes the microphone only. `react()` returns `false` if the call is not connected yet.
 
-</details>
-
-<details> <summary>Events</summary>
+### Events
 
 ```javascript
 call.on('ringing', () => {})
 call.on('connected', () => {})
-call.on('ended', reason => {})          // 'connection_closed' if the socket drops
+call.on('ended', reason => {})
 call.on('error', err => {})
 
 call.on('item', ({ index, kind, source }) => {})
 call.on('playlist_looped', () => {})
 call.on('playlist_ended', () => {})
-call.on('downgraded', () => {})         // video dropped to audio
+call.on('downgraded', () => {})
 call.on('silent', state => {})
 
 call.on('peer_mute', muted => {})
@@ -608,74 +649,40 @@ call.on('hand_raise', ({ jid, raised }) => {})
 call.on('reaction', reaction => {})
 call.on('screen_share', share => {})
 call.on('peer_video', change => {})
-call.on('inbound_audio', pcm => {})     // Float32Array, 16 kHz mono, 60 ms
-call.on('inbound_video', frame => {})   // decoded H.264 frame
-call.on('audio_finished', () => {})     // current audio item reached its end
-call.on('reconnecting', detail => {})   // connection is recovering
+call.on('inbound_audio', pcm => {})
+call.on('inbound_video', frame => {})
+call.on('audio_finished', () => {})
+call.on('reconnecting', detail => {})
 call.on('reconnected', () => {})
 
-call.on('group_state', state => {})     // group roster snapshot
+call.on('group_state', state => {})
 call.on('participants_changed', ({ added, removed }) => {})
 call.on('waiting_room', room => {})
-call.on('participant_audio', (jid, pcm) => {})  // audio from one participant
+call.on('participant_audio', (jid, pcm) => {})
 ```
 
-</details>
+`ended` gives a reason, and `connection_closed` when the socket drops. `downgraded` means video dropped to audio. `inbound_audio` gives PCM frames of 960 samples, which is 60 ms at 16 kHz. `inbound_video` gives an H.264 access unit. `audio_finished` means the current audio item reached its end. `reconnecting` means the connection is recovering. `participant_audio` gives audio from one participant.
 
-<details> <summary>Incoming Calls</summary>
+### Video
+
+Video is not supported by the built-in media engine. Video files are rejected, and no video is sent.
+
+`inbound_video` still reports the H.264 access units the peer sends. `shareScreen()` only sends the peer a screen-share notice. It needs a call with video, and it does not send a picture.
+
+`upgradeToVideo()` resolves to `'accepted'`, `'rejected'`, `'rejected_by_timeout'`, `'error'`, `'timeout'`, or `'cancelled'`.
 
 ```javascript
-await voip.listen() // register the call handlers, safe to call twice
-
-voip.on('call_incoming', async call => {
-  console.log('incoming from', call.peerJid, call.callId)
-  await voip.acceptCall(call.callId)
-})
-
-voip.on('call_inbound_audio', ({ call, pcm }) => {})
-voip.on('call_ended', call => console.log('ended', call.callId))
-
-await voip.rejectCall(callId)
-await voip.hangup(callId)
-
-// events: call_incoming, call_state, call_ended, call_peer_mute, call_inbound_audio,
-// call_inbound_video, call_hand_raise, call_reaction, call_screen_share,
-// call_video_state, call_outbound_audio_finished, call_error, call_reconnecting,
-// call_reconnected, call_group_state, call_waiting_room, call_participant_audio
+const result = await call.upgradeToVideo()
 ```
 
-`voip.incoming()` returns the ringing incoming calls. It is a method, not a getter.
-
-`voip.coordinator` is the raw engine (`feedLiveAudio`, `feedLiveVideo`, `setExternalAudioMode`, ...).
-
-</details>
-
-<details> <summary>Participants & Approval</summary>
-
-```javascript
-call.participants                           // current group members
-call.waitingRoom                            // people waiting for approval, null if none
-call.link                                   // call link, null if the call has none
-
-await call.addParticipant('628111111111')   // invite into the call
-await call.ringParticipant('628111111111')  // invite and ring
-await call.setApprovalRequired(true)        // waiting room on or off
-await call.admit('628111111111')            // let a waiting person in
-await call.deny('628111111111')             // reject a waiting person
-```
-
-Targets can be a number or a jid. Numbers are converted to a LID before the request is sent.
-
-</details>
-
-<details> <summary>Group Calls</summary>
+### Group calls
 
 ```javascript
 const call = await voip.groupCall(
-  ['628111111111', '628222222222'],   // at least two numbers besides yourself
+  ['628111111111', '628222222222'],
   './song.mp3',
   '480p',
-  { groupJid: '120363000000000000@g.us' } // group chat the call belongs to
+  { groupJid: '120363000000000000@g.us' }
 )
 
 call.on('participants_changed', ({ added, removed }) => {
@@ -683,39 +690,51 @@ call.on('participants_changed', ({ added, removed }) => {
 })
 ```
 
-A group call is one call with several participants, so it uses one slot in `maxConcurrentCalls`.
+The numbers are the people to ring, at least two besides yourself. `groupJid` is the group chat the call belongs to. A group call is one call with several participants, so it uses one slot in `maxConcurrentCalls`.
 
-</details>
-
-<details> <summary>Call Links & Rooms</summary>
+### Participants and approval
 
 ```javascript
-// create a room, the call stays open until you hang up
+call.participants
+call.waitingRoom
+call.link
+
+await call.addParticipant('628111111111')
+await call.ringParticipant('628111111111')
+await call.setApprovalRequired(true)
+await call.admit('628111111111')
+await call.deny('628111111111')
+```
+
+`participants` is the current group members. `waitingRoom` lists people waiting for approval, or `null` if none. `link` is the call link, or `null` if the call has none. `addParticipant()` invites into the call, and `ringParticipant()` invites and rings. `setApprovalRequired()` turns the waiting room on or off.
+
+Targets can be a number or a jid. Numbers are converted to a LID before the request is sent.
+
+### Call links and rooms
+
+```javascript
 const room = await voip.createRoom('./song.mp3', '480p', {
-  requireApproval: true,   // waiting room, approve people with call.admit()
+  requireApproval: true,
   loop: true
 })
 console.log(room.link)
 
-// join an existing link
 const joined = await voip.joinLink('https://call.whatsapp.com/voice/xxxx', './song.mp3')
 
-// read the link of a call, and check a link before joining
-const link = await voip.getLink(room)                 // or getLink(callId)
+const link = await voip.getLink(room)
 const info = await voip.previewLink('https://call.whatsapp.com/voice/xxxx')
 ```
 
-- `createRoom()` sets `autoEndCall: false` unless you pass your own.
-- `joinLink()` uses a 10 minute safety timeout by default (`safetyMs` changes it). See Multi Call for what happens when it fires.
+- `createRoom()` keeps the call open until you hang up. It sets `autoEndCall: false` unless you pass your own.
+- `joinLink()` uses a 10 minute safety timeout by default. `safetyMs` changes it. See Multiple calls for what happens when it fires.
 - `requireApproval` in `createRoom()` turns the waiting room on once the call is connected.
+- `getLink()` takes a room or a call ID. `previewLink()` checks a link before you join it.
 
-</details>
-
-<details> <summary>Helpers by Call ID</summary>
+### Helpers by call ID
 
 ```javascript
-voip.activeCalls()                  // summaries of active calls
-voip.info(callId)                   // details of one call, or null
+voip.activeCalls()
+voip.info(callId)
 voip.silent(callId, true)
 voip.mute(callId, true)
 voip.react(callId, '👍')
@@ -727,20 +746,16 @@ voip.approval(callId, true)
 voip.link(callId)
 ```
 
-All helpers except `info()` throw `No active call with id ...` if the call is gone.
+`activeCalls()` returns summaries of active calls, and `info()` returns the details of one call, or `null`. The other helpers that take a call ID throw `No active call with id ...` if the call is gone.
 
-</details>
-
-<details> <summary>Multi Call</summary>
+### Multiple calls
 
 ```javascript
 const voip = new Voip(sock, { maxConcurrentCalls: 3 })
 
-// one by one
 const a = await voip.call('628111111111', './song.mp3')
 const b = await voip.call('628222222222', './song.mp3')
 
-// many numbers at once
 const results = await voip.callMany(
   ['628111111111', '628222222222', '628333333333'],
   './song.mp3'
@@ -755,18 +770,23 @@ for (const { jid, call, error } of results) {
   call.on('error', err => console.error(jid, err))
 }
 
-voip.calls                  // active calls
+voip.calls
 voip.calls[0].callId
-voip.calls[0].target        // dialed number
-await voip.hangup(callId)   // end one call
-await voip.end()            // end all calls
-await voip.end(true)        // only release the slots
+voip.calls[0].target
+await voip.hangup(callId)
+await voip.end()
+await voip.end(true)
 ```
 
-- `maxConcurrentCalls` defaults to `1`. Each call gets its own relay, codec and audio.
+- `maxConcurrentCalls` is unlimited by default. Each call gets its own relay, codec and audio.
 - Incoming calls, group calls, call links, and rooms count toward the limit too.
-- A call over the limit throws `Maximum concurrent calls reached`. In `callMany()` it is returned as `error` for that number and the rest still go through.
-- `callMany()` takes the same media and options as `call()` and calls duplicate numbers once.
-- A safety timeout emits `error` if a call never ends. It starts at 105s, or 10 minutes for `joinLink()` and `createRoom()`. When a playlist item starts, audio items clear it. The call is not hung up by the timeout, so call `hangup()` yourself when you are done.
+- A call over the limit throws `Maximum concurrent calls reached`. In `callMany()` it is returned as `error` for that number, and the rest still go through.
+- `callMany()` takes the same media and options as `call()`, and calls duplicate numbers once.
+- `end()` ends all calls. `end(true)` only releases the slots.
+- A safety timeout emits `error` if a call never ends. It starts at 105 seconds, or 10 minutes for `joinLink()` and `createRoom()`. When a playlist item starts, audio items clear it. The timeout does not hang up the call, so call `hangup()` yourself when you are done.
 
-</details>
+### Limits
+
+- Video is not supported. Video files are rejected, and no video is sent.
+- Audio the engine cannot decode is rejected. The engine decodes PCM (wav), FLAC, MP3, and Opus, so AAC and Vorbis are rejected.
+- One `Voip` per socket. After a reconnect, create a new one.
