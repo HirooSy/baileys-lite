@@ -5,7 +5,7 @@ import { Cache } from '../../core/cache.js'
 import { makeKeyedMutex, makeMutex } from '../../core/concurrency.js'
 import { proto } from '../../proto/index.js'
 import { BIZ_BOT_SUPPORT_PAYLOAD, DEFAULT_CACHE_TTLS, WA_DEFAULT_EPHEMERAL } from '../defaults.js'
-import { AssociationType } from '../constants.js'
+import { AssociationType, WAMessageStatus } from '../constants.js'
 import {
 	bindWaitForEvent,
 	delay,
@@ -61,6 +61,31 @@ export const makeMessagesSocket = (config) => {
     const patchMessageBeforeSending = (message, jids) => currentPatchMessageBeforeSending(message, jids);
     const sock = makeNewsletterSocket(config);
     const { ev, authState, messageMutex, signalRepository, upsertMessage, query, fetchPrivacySettings, sendNode, groupMetadata, groupToggleEphemeral, registerSocketEndHandler } = sock;
+    const serverAckTrackers = new Map();
+    ev.on('messages.update', updates => {
+        for (const { key, update } of updates) {
+            if (update?.status === WAMessageStatus.SERVER_ACK && key?.id) {
+                serverAckTrackers.get(key.id)?.resolve();
+            }
+        }
+    });
+    const trackServerAck = id => {
+        if (serverAckTrackers.has(id))
+            return serverAckTrackers.get(id);
+        let resolve;
+        const timeoutMs = config.defaultQueryTimeoutMs ?? 60000;
+        const promise = new Promise(r => { resolve = r; });
+        const timer = setTimeout(() => resolve(), timeoutMs);
+        const tracker = {
+            promise: promise.finally(() => {
+                clearTimeout(timer);
+                serverAckTrackers.delete(id);
+            }),
+            resolve: () => resolve()
+        };
+        serverAckTrackers.set(id, tracker);
+        return tracker;
+    };
     const getLIDForPN = signalRepository.lidMapping.getLIDForPN.bind(signalRepository.lidMapping);
 
     const inFlightTcTokenIssuance = new Set();
@@ -1385,6 +1410,9 @@ export const makeMessagesSocket = (config) => {
                 }
                 if (associationType !== undefined && associationParentKey) {
                     associateMessage(fullMsg, associationType, associationParentKey);
+                    if (associationType === AssociationType.MEDIA_POLL && associationParentKey.fromMe !== false) {
+                        await serverAckTrackers.get(associationParentKey.id)?.promise;
+                    }
                 }
                 const isNewsletter = isJidNewsletter(jid);
                 const isEventMsg = 'event' in content && !!content.event;
@@ -1488,6 +1516,9 @@ export const makeMessagesSocket = (config) => {
                         },
                         content: undefined
                     });
+                }
+                if (isPollMsg && !isNewsletter) {
+                    trackServerAck(fullMsg.key.id);
                 }
                 await relayMessage(jid, fullMsg.message, {
                     messageId: fullMsg.key.id,
